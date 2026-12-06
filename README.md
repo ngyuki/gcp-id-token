@@ -57,7 +57,7 @@ gcp-id-token -client-id <CLIENT_ID> [-port 8765] [-login-hint you@example.com]
 You can inspect the payload of the obtained token as follows.
 
 ```sh
-gcp-id-token -client-id <CLIENT_ID> | cut -d. -f2 | base64 -d 2>/dev/null
+gcp-id-token -client-id <CLIENT_ID> | cut -d. -f2 | basenc -d --base64url
 ```
 
 ## Example IAM role trust policy

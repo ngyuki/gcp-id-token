@@ -57,7 +57,7 @@ gcp-id-token -client-id <CLIENT_ID> [-port 8765] [-login-hint you@example.com]
 取得したトークンのペイロードは次のように確認できる。
 
 ```sh
-gcp-id-token -client-id <CLIENT_ID> | cut -d. -f2 | base64 -d 2>/dev/null
+gcp-id-token -client-id <CLIENT_ID> | cut -d. -f2 | basenc -d --base64url
 ```
 
 ## IAM ロールの信頼ポリシーの例
