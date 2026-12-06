@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/base64"
 	"net/url"
-	"strings"
 	"testing"
 )
 
@@ -11,21 +10,6 @@ import (
 func makeJWT(payload string) string {
 	enc := base64.RawURLEncoding
 	return enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
-}
-
-func TestRandomToken(t *testing.T) {
-	a, err := randomToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := randomToken()
-	// 16 バイトを base64url（パディングなし）にすると 22 文字
-	if len(a) != 22 || strings.ContainsAny(a, "=+/") {
-		t.Errorf("unexpected token: %q", a)
-	}
-	if a == b {
-		t.Errorf("tokens should differ: %q", a)
-	}
 }
 
 func TestBuildAuthURL(t *testing.T) {
@@ -79,20 +63,20 @@ func TestJWTNonce(t *testing.T) {
 func TestVerify(t *testing.T) {
 	tok := makeJWT(`{"nonce":"N"}`)
 
-	got, err := verify(map[string]string{"id_token": tok, "state": "S"}, "S", "N")
+	got, err := verify(url.Values{"id_token": {tok}, "state": {"S"}}, "S", "N")
 	if err != nil || got != tok {
 		t.Errorf("ok case: got %q, %v", got, err)
 	}
 
 	cases := []struct {
 		name   string
-		params map[string]string
+		params url.Values
 		want   string
 	}{
 		{"timeout", nil, "authorization failed: timeout"},
-		{"error", map[string]string{"error": "access_denied"}, `authorization failed: {error="access_denied"}`},
-		{"state", map[string]string{"id_token": tok, "state": "X"}, "state mismatch"},
-		{"nonce", map[string]string{"id_token": makeJWT(`{"nonce":"X"}`), "state": "S"}, "nonce mismatch"},
+		{"error", url.Values{"error": {"access_denied"}}, "authorization failed: map[error:[access_denied]]"},
+		{"state", url.Values{"id_token": {tok}, "state": {"X"}}, "state mismatch"},
+		{"nonce", url.Values{"id_token": {makeJWT(`{"nonce":"X"}`)}, "state": {"S"}}, "nonce mismatch"},
 	}
 	for _, c := range cases {
 		_, err := verify(c.params, "S", "N")

@@ -12,13 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"runtime"
 	"runtime/debug"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cli/browser"
 )
 
 const (
@@ -51,25 +50,17 @@ func fatalf(format string, a ...any) {
 	os.Exit(1)
 }
 
-// randomToken は state / nonce 用のランダム文字列を作る（16 バイトを base64url、パディングなし）
-func randomToken() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
-}
-
 // buildAuthURL は認可エンドポイントへの URL を組み立てる
 func buildAuthURL(clientID, redirectURI, state, nonce, loginHint string) string {
-	q := url.Values{}
-	q.Set("client_id", clientID)
-	q.Set("response_type", "id_token")
-	q.Set("response_mode", "form_post")
-	q.Set("scope", "openid email")
-	q.Set("redirect_uri", redirectURI)
-	q.Set("state", state)
-	q.Set("nonce", nonce)
+	q := url.Values{
+		"client_id":     {clientID},
+		"response_type": {"id_token"},
+		"response_mode": {"form_post"},
+		"scope":         {"openid email"},
+		"redirect_uri":  {redirectURI},
+		"state":         {state},
+		"nonce":         {nonce},
+	}
 	if loginHint != "" {
 		q.Set("login_hint", loginHint)
 	}
@@ -97,32 +88,18 @@ func jwtNonce(token string) (string, error) {
 	return claims.Nonce, nil
 }
 
-// formatParams はエラー表示用にパラメータを key=value の形で並べる
-func formatParams(params map[string]string) string {
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	s := make([]string, 0, len(keys))
-	for _, k := range keys {
-		s = append(s, k+"="+strconv.Quote(params[k]))
-	}
-	return "{" + strings.Join(s, ", ") + "}"
-}
-
 // verify は認可レスポンスを検証して ID トークンを返す。params が nil ならタイムアウト
-func verify(params map[string]string, state, nonce string) (string, error) {
-	idToken, ok := params["id_token"]
-	if !ok {
-		if params == nil {
-			return "", errors.New("authorization failed: timeout")
-		}
-		return "", fmt.Errorf("authorization failed: %s", formatParams(params))
+func verify(params url.Values, state, nonce string) (string, error) {
+	if params == nil {
+		return "", errors.New("authorization failed: timeout")
 	}
-	if params["state"] != state {
+	if !params.Has("id_token") {
+		return "", fmt.Errorf("authorization failed: %v", params)
+	}
+	if params.Get("state") != state {
 		return "", errors.New("state mismatch")
 	}
+	idToken := params.Get("id_token")
 	got, err := jwtNonce(idToken)
 	if err != nil {
 		return "", fmt.Errorf("nonce mismatch: %w", err)
@@ -131,64 +108,6 @@ func verify(params map[string]string, state, nonce string) (string, error) {
 		return "", errors.New("nonce mismatch")
 	}
 	return idToken, nil
-}
-
-// isWSL は WSL 上で動いているかどうかを判定する
-func isWSL() bool {
-	if os.Getenv("WSL_DISTRO_NAME") != "" {
-		return true
-	}
-	b, err := os.ReadFile("/proc/version")
-	return err == nil && strings.Contains(strings.ToLower(string(b)), "microsoft")
-}
-
-// openBrowser は OS ごとのコマンドでブラウザを開く。
-// 失敗しても URL は表示済みなので呼び出し側で致命的エラーにはしない
-func openBrowser(u string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", u)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
-	default:
-		name := "xdg-open"
-		if isWSL() {
-			if _, err := exec.LookPath("wslview"); err == nil {
-				name = "wslview"
-			}
-		}
-		cmd = exec.Command(name, u)
-	}
-	// 標準出力はトークン専用なので、子プロセスの出力は捨てる
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go cmd.Wait()
-	return nil
-}
-
-// requestParams は POST ならフォームボディ、GET ならクエリ文字列をパースする
-// （エラーは GET のクエリで返ることがある）
-func requestParams(r *http.Request) (map[string]string, error) {
-	var values url.Values
-	switch r.Method {
-	case http.MethodPost:
-		if err := r.ParseForm(); err != nil {
-			return nil, err
-		}
-		values = r.PostForm
-	default:
-		values = r.URL.Query()
-	}
-	params := make(map[string]string, len(values))
-	for k, v := range values {
-		if len(v) > 0 {
-			params[k] = v[0]
-		}
-	}
-	return params, nil
 }
 
 func main() {
@@ -216,14 +135,8 @@ func main() {
 		os.Exit(2)
 	}
 
-	state, err := randomToken()
-	if err != nil {
-		fatalf("error: failed to generate state: %v", err)
-	}
-	nonce, err := randomToken()
-	if err != nil {
-		fatalf("error: failed to generate nonce: %v", err)
-	}
+	state := rand.Text()
+	nonce := rand.Text()
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
 	ln, err := net.Listen("tcp", addr)
@@ -232,29 +145,28 @@ func main() {
 	}
 
 	// 最初に id_token か error を含んだリクエストのパラメータだけを受け取る
-	resultCh := make(chan map[string]string, 1)
+	resultCh := make(chan url.Values, 1)
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			params, err := requestParams(r)
-			if err != nil {
+			// POST のフォームボディと GET のクエリの両方を見る（エラーは GET のクエリで返ることがある）
+			if err := r.ParseForm(); err != nil {
 				http.Error(w, "Bad Request", http.StatusBadRequest)
 				return
 			}
-			_, hasToken := params["id_token"]
-			_, hasError := params["error"]
-			if !hasToken && !hasError {
+			params := r.Form
+			if !params.Has("id_token") && !params.Has("error") {
 				// favicon などの余計なリクエストは読み飛ばす
 				http.NotFound(w, r)
 				return
 			}
-			if params["state"] != state {
+			if params.Get("state") != state {
 				// 別のページなどから送られた state 不一致のリクエストで中断されないよう、読み飛ばして待ち続ける
 				logf("ignored request with mismatched state")
 				http.Error(w, "State mismatch", http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			if hasToken {
+			if params.Has("id_token") {
 				w.WriteHeader(http.StatusOK)
 				w.Write([]byte("Signed in. You can close this tab."))
 			} else {
@@ -277,14 +189,18 @@ func main() {
 		}
 	}()
 
-	redirectURI := "http://" + addr
-	authURL := buildAuthURL(*clientID, redirectURI, state, nonce, *loginHint)
+	authURL := buildAuthURL(*clientID, "http://"+addr, state, nonce, *loginHint)
 	logf("Open the following URL and sign in to Google:\n%s", authURL)
-	if err := openBrowser(authURL); err != nil {
-		logf("Failed to open browser: %v", err)
-	}
+	// 標準出力はトークン専用なので、ブラウザ起動コマンドの出力は標準エラーへ回す。
+	// 起動コマンドの終了を待つので goroutine で呼び、失敗しても URL は表示済みなので致命的エラーにしない
+	browser.Stdout = os.Stderr
+	go func() {
+		if err := browser.OpenURL(authURL); err != nil {
+			logf("Failed to open browser: %v", err)
+		}
+	}()
 
-	var result map[string]string
+	var result url.Values
 	select {
 	case result = <-resultCh:
 	case <-time.After(authTimeout):
